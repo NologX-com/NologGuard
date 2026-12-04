@@ -88,6 +88,14 @@ namespace NologGuard
                 new string[] { "9.9.9.11", "149.112.112.11" },
                 new string[] { "2620:fe::11", "2620:fe::fe:11" }),
             new DohProvider(
+                "quad9-unsecured",
+                "Quad9 Unsecured (9.9.9.10)",
+                "dns10.quad9.net",
+                "/dns-query",
+                new string[] { "9.9.9.10", "149.112.112.10", "2620:fe::10", "2620:fe::fe:10" },
+                new string[] { "9.9.9.10", "149.112.112.10" },
+                new string[] { "2620:fe::10", "2620:fe::fe:10" }),
+            new DohProvider(
                 "cloudflare",
                 "Cloudflare (1.1.1.1)",
                 "cloudflare-dns.com",
@@ -176,8 +184,8 @@ namespace NologGuard
     [DataContract]
     public sealed class AppConfig
     {
-        public const string AppVersion = "1.2.4";
-        public const string UserAgent = "NologGuard/1.2.4 (NologX.com)";
+        public const string AppVersion = "1.2.5";
+        public const string UserAgent = "NologGuard/1.2.5 (NologX.com)";
         public const string GitHubRepo = "NologX-com/NologGuard";
 
         [DataMember] public string Language { get; set; }
@@ -266,7 +274,7 @@ namespace NologGuard
             AppConfig cfg = new AppConfig();
             cfg.Language = Strings.ResolveSystemLanguage();
             cfg.ProxyPort = 8899;
-            cfg.DohProviderId = "quad9";
+            cfg.DohProviderId = "cloudflare";
             cfg.CustomDohUrl = "https://dns.quad9.net/dns-query";
             cfg.SplitMode = SniSplitMode.SmartSni;
             cfg.ChunkSize = 2;
@@ -290,7 +298,7 @@ namespace NologGuard
         {
             if (!Strings.IsSupported(Language)) Language = "en";
             if (ProxyPort < 1024 || ProxyPort > 65535) ProxyPort = 8899;
-            if (string.IsNullOrEmpty(DohProviderId)) DohProviderId = "quad9";
+            if (string.IsNullOrEmpty(DohProviderId)) DohProviderId = "cloudflare";
             if (string.IsNullOrEmpty(CustomDohUrl)) CustomDohUrl = "https://dns.quad9.net/dns-query";
             if (ChunkSize < 1 || ChunkSize > 64) ChunkSize = 2;
             if (ChunkDelayMs < 0 || ChunkDelayMs > 50) ChunkDelayMs = 2;

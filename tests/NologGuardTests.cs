@@ -236,9 +236,10 @@ namespace NologGuardTests
 
                 if (mode == SniSplitMode.SmartSni)
                 {
-                    Assert(slices.Count == 3, "SmartSni should produce 3 slices");
+                    Assert(slices.Count == 2, "SmartSni should produce 2 slices");
                     int sniMid = sni.SniOffset + (sni.SniLength / 2);
-                    Assert(slices[0].Count == 2 && slices[1].Offset + slices[1].Count == sniMid, "Must split header & SNI midpoint");
+                    Assert(slices[0].Offset == 0 && slices[0].Count == sniMid && slices[1].Offset == sniMid,
+                        "SmartSni must keep TLS header intact and split cleanly at SNI midpoint");
                 }
             }
         }
@@ -673,6 +674,11 @@ namespace NologGuardTests
             Assert(customIp.Port == 443, "Expected default port 443");
             Assert(customIp.BootstrapIps.Length == 1 && customIp.BootstrapIps[0] == "1.1.1.2", "IP DoH should auto-populate BootstrapIps");
             Assert(customIp.SystemDnsIpv4.Length == 1 && customIp.SystemDnsIpv4[0] == "1.1.1.2", "IPv4 port-443 DoH should populate SystemDnsIpv4");
+
+            DohProvider quad9Unsecured = DohProvider.FindById("quad9-unsecured", null);
+            Assert(quad9Unsecured.Host == "dns10.quad9.net", "Expected dns10.quad9.net host, got " + quad9Unsecured.Host);
+            Assert(quad9Unsecured.BootstrapIps.Length > 0 && quad9Unsecured.BootstrapIps[0] == "9.9.9.10",
+                "Expected 9.9.9.10 bootstrap IP for quad9-unsecured");
         }
 
         private static void TestDomainBlocklistPerPresetIsolation()
@@ -712,13 +718,27 @@ namespace NologGuardTests
             {
                 File.WriteAllText(
                     DomainBlocklist.GetCacheFilePath("hagezi-pro", tempDir),
-                    "||googleapis.com^\n||firebaselogging.googleapis.com^\n||mp.microsoft.com^\n||s-microsoft.com^\n||apps.microsoft.com^\n||windowsupdate.com^\n||login.live.com^\n||ads-tracker.example.test^\n",
+                    "||googleapis.com^\n||notifications.googleapis.com^\n||firebaselogging.googleapis.com^\n" +
+                    "||id.google.com^\n||id.google.com.vn^\n||id.l.google.com^\n||id.google.co.jp^\n" +
+                    "||ogs.google.com^\n||plusone.google.com^\n||ogads-pa.clients6.google.com^\n" +
+                    "||adsense.google.com^\n||id.google.evil.com^\n" +
+                    "||mp.microsoft.com^\n||s-microsoft.com^\n||apps.microsoft.com^\n||windowsupdate.com^\n||login.live.com^\n||ads-tracker.example.test^\n",
                     Encoding.UTF8);
 
                 DomainBlocklist bl = DomainBlocklist.Build("hagezi-pro", null, tempDir);
                 Assert(!bl.IsBlocked("googleapis.com"), "googleapis.com must always be allowed");
                 Assert(!bl.IsBlocked("generativelanguage.googleapis.com"), "subdomains of googleapis.com must always be allowed");
+                Assert(!bl.IsBlocked("notifications.googleapis.com"), "notifications.googleapis.com must stay allowed");
                 Assert(!bl.IsBlocked("firebaselogging.googleapis.com"), "firebaselogging.googleapis.com must stay allowed");
+                Assert(!bl.IsBlocked("id.google.com"), "id.google.com must stay allowed");
+                Assert(!bl.IsBlocked("id.google.com.vn"), "id.google.com.vn must stay allowed");
+                Assert(!bl.IsBlocked("id.l.google.com"), "id.l.google.com must stay allowed");
+                Assert(!bl.IsBlocked("id.google.co.jp"), "id.google.co.jp must stay allowed");
+                Assert(!bl.IsBlocked("ogs.google.com"), "ogs.google.com must stay allowed");
+                Assert(!bl.IsBlocked("plusone.google.com"), "plusone.google.com must stay allowed");
+                Assert(bl.IsBlocked("ogads-pa.clients6.google.com"), "ogads-pa.clients6.google.com must remain blocked");
+                Assert(bl.IsBlocked("adsense.google.com"), "adsense.google.com must remain blocked");
+                Assert(bl.IsBlocked("id.google.evil.com"), "id.google.evil.com must NOT match ccTLD allow helper");
                 Assert(!bl.IsBlocked("storeedgefd.dsx.mp.microsoft.com"), "Microsoft Store edge must stay allowed");
                 Assert(!bl.IsBlocked("fe3cr.delivery.mp.microsoft.com"), "Microsoft Store delivery must stay allowed");
                 Assert(!bl.IsBlocked("store-images.s-microsoft.com"), "Microsoft Store images must stay allowed");

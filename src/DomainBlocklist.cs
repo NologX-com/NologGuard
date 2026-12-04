@@ -128,11 +128,26 @@ namespace NologGuard
 
         /// <summary>
         /// Always-allowed service domains so strict third-party filter lists never break
-        /// Google APIs (Chrome/AI/Fonts/Firebase) or Microsoft Store / Windows Update.
+        /// Google Auth/APIs/Notifications or Microsoft Store / Windows Update.
         /// </summary>
         public static readonly string[] BuiltInAllowDomains = new string[]
         {
             "googleapis.com",
+            "notifications.googleapis.com",
+            "id.google.com",
+            "id.google.com.vn",
+            "id.l.google.com",
+            "accounts.google.com",
+            "ogs.google.com",
+            "apis.google.com",
+            "play.google.com",
+            "contacts.google.com",
+            "plusone.google.com",
+            "notifications-pa.clients6.google.com",
+            "waa-pa.clients6.google.com",
+            "signaler-pa.clients6.google.com",
+            "peoplestack-pa.clients6.google.com",
+            "scone-pa.clients6.google.com",
             "mp.microsoft.com",
             "s-microsoft.com",
             "apps.microsoft.com",
@@ -374,6 +389,7 @@ namespace NologGuard
             IPAddress ip;
             if (IPAddress.TryParse(h, out ip)) return false;
             if (DomainMatcher.IsLocalOnlyHostname(h)) return false;
+            if (IsBuiltInSafeGoogleIdHost(h)) return false;
 
             if (_allowed.Count > 0 && MatchesDomainOrParent(_allowed, h))
             {
@@ -381,6 +397,43 @@ namespace NologGuard
             }
 
             return MatchesDomainOrParent(_blocked, h);
+        }
+
+        /// <summary>
+        /// Allows country-code Google session/auth hosts (e.g. id.google.de, id.google.co.jp,
+        /// id.google.com.vn) required by Google Search/Notifications without broad google.com allowlisting.
+        /// </summary>
+        private static bool IsBuiltInSafeGoogleIdHost(string h)
+        {
+            const string prefix = "id.google.";
+            if (!h.StartsWith(prefix, StringComparison.Ordinal)) return false;
+            int tailStart = prefix.Length;
+            int tailLen = h.Length - tailStart;
+
+            if (tailLen == 3)
+            {
+                return string.Equals(h, "id.google.com", StringComparison.Ordinal);
+            }
+            if (tailLen == 2)
+            {
+                return IsAsciiLowerLetter(h[tailStart]) && IsAsciiLowerLetter(h[tailStart + 1]);
+            }
+            if (tailLen == 5)
+            {
+                return h[tailStart] == 'c' && h[tailStart + 1] == 'o' && h[tailStart + 2] == '.' &&
+                       IsAsciiLowerLetter(h[tailStart + 3]) && IsAsciiLowerLetter(h[tailStart + 4]);
+            }
+            if (tailLen == 6)
+            {
+                return h[tailStart] == 'c' && h[tailStart + 1] == 'o' && h[tailStart + 2] == 'm' && h[tailStart + 3] == '.' &&
+                       IsAsciiLowerLetter(h[tailStart + 4]) && IsAsciiLowerLetter(h[tailStart + 5]);
+            }
+            return false;
+        }
+
+        private static bool IsAsciiLowerLetter(char c)
+        {
+            return c >= 'a' && c <= 'z';
         }
 
         private static bool MatchesDomainOrParent(CompactDomainSet set, string normalizedHost)

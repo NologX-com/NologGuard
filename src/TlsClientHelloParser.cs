@@ -138,29 +138,26 @@ namespace NologGuard
 
             if (mode == SniSplitMode.SmartSni)
             {
-                int p1 = Math.Min(2, length);
-                slices.Add(new ByteSlice(0, p1));
-
                 if (sni != null && sni.SniFound && sni.SniLength >= 2)
                 {
                     int sniMid = sni.SniOffset + (sni.SniLength / 2);
-                    if (sniMid > p1 && sniMid < length)
+                    if (sniMid > 0 && sniMid < length)
                     {
-                        slices.Add(new ByteSlice(p1, sniMid - p1));
+                        slices.Add(new ByteSlice(0, sniMid));
                         slices.Add(new ByteSlice(sniMid, length - sniMid));
                         return slices;
                     }
                 }
 
-                int mid = Math.Max(p1 + 1, length / 2);
-                if (mid < length)
+                int mid = length / 2;
+                if (mid > 0 && mid < length)
                 {
-                    slices.Add(new ByteSlice(p1, mid - p1));
+                    slices.Add(new ByteSlice(0, mid));
                     slices.Add(new ByteSlice(mid, length - mid));
                 }
-                else if (p1 < length)
+                else
                 {
-                    slices.Add(new ByteSlice(p1, length - p1));
+                    slices.Add(new ByteSlice(0, length));
                 }
                 return slices;
             }
