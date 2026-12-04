@@ -43,6 +43,11 @@ namespace NologGuardTests
             RunTest("TlsClientHelloParser_CoalescedRecordHandshakeBound", TestTlsCoalescedRecordBound);
             RunTest("SingleInstanceLock_RelaunchWaitsAndAcquires", TestSingleInstanceLockRelaunch);
             RunTest("UpdateChecker_VersionAndJsonParsing", TestUpdateCheckerParsing);
+            RunTest("UpdateChecker_TrustedReleaseUrlValidation", TestUpdateCheckerTrustedReleaseUrl);
+            RunTest("DohResolver_FiltersSinkholeAndRebindingIps", TestDohFiltersSinkholeIps);
+            RunTest("WindowsNetworkHelper_SanitizesNetshAndGuids", TestWindowsNetworkHelperSanitizers);
+            RunTest("ProxyServer_PlainHttpStripsProxyAuthAndRejectsInvalidMethod", TestProxyPlainHttpSecurity);
+            RunTest("DomainMatcher_FastNormalizeAndIpPrecheck", TestDomainMatcherFastNormalizeAndIpPrecheck);
             RunTest("Strings_All32LanguagesComplete", TestAllLanguagesComplete);
 
             if (runLive)
@@ -903,6 +908,144 @@ namespace NologGuardTests
             Assert(UpdateChecker.ExtractJsonField(sampleJson, "tag_name") == "v1.3.0", "Extract tag_name failed");
             Assert(UpdateChecker.ExtractJsonField(sampleJson, "html_url") == "https://github.com/NologX-com/NologGuard/releases/tag/v1.3.0",
                 "Extract html_url failed");
+        }
+
+        private static void TestUpdateCheckerTrustedReleaseUrl()
+        {
+            Assert(UpdateChecker.IsTrustedReleaseUrl("https://github.com/NologX-com/NologGuard/releases/tag/v1.2.6", "NologX-com/NologGuard"),
+                "Expected exact repo release URL to pass");
+            Assert(!UpdateChecker.IsTrustedReleaseUrl("http://github.com/NologX-com/NologGuard/releases/tag/v1.2.6", "NologX-com/NologGuard"),
+                "HTTP release URL must be rejected");
+            Assert(!UpdateChecker.IsTrustedReleaseUrl("https://github.com.evil.com/NologX-com/NologGuard/releases/tag/v1.2.6", "NologX-com/NologGuard"),
+                "Lookalike host must be rejected");
+            Assert(!UpdateChecker.IsTrustedReleaseUrl("https://github.com/evil-org/NologGuard/releases/tag/v1.2.6", "NologX-com/NologGuard"),
+                "Other GitHub repository URL must be rejected");
+        }
+
+        private static void TestDohFiltersSinkholeIps()
+        {
+            List<IPAddress> raw = new List<IPAddress>
+            {
+                IPAddress.Any,
+                IPAddress.IPv6Any,
+                IPAddress.Loopback,
+                IPAddress.IPv6Loopback,
+                IPAddress.Parse("::ffff:127.0.0.1"),
+                IPAddress.Parse("::ffff:0.0.0.0"),
+                IPAddress.Parse("1.1.1.1"),
+                IPAddress.Parse("2606:4700:4700::1111")
+            };
+            List<IPAddress> filtered = DohResolver.FilterSafeDohAddresses(raw);
+            Assert(filtered.Count == 2, "Expected only 2 public IPs after filtering sinkhole/loopback IPs, got " + filtered.Count);
+            Assert(filtered[0].ToString() == "1.1.1.1", "Expected 1.1.1.1 retained");
+            Assert(filtered[1].ToString() == "2606:4700:4700::1111", "Expected 2606:4700:4700::1111 retained");
+        }
+
+        private static void TestWindowsNetworkHelperSanitizers()
+        {
+            Assert(WindowsNetworkHelper.SanitizeNetshInterfaceName("Wi-Fi") == "Wi-Fi", "Valid Wi-Fi name should pass");
+            Assert(WindowsNetworkHelper.SanitizeNetshInterfaceName("Local Area Connection* 10") == "Local Area Connection* 10",
+                "Standard adapter name with asterisk/space should pass");
+            Assert(WindowsNetworkHelper.SanitizeNetshInterfaceName("Wi-Fi\" & calc.exe") == null,
+                "Netsh command injection quote/ampersand must be rejected");
+            Assert(WindowsNetworkHelper.SanitizeNetshInterfaceName("Eth\r\nnetsh") == null,
+                "CRLF injection must be rejected");
+
+            Assert(WindowsNetworkHelper.IsSafeDohTemplateUrl("https://cloudflare-dns.com/dns-query"), "Valid HTTPS DoH template should pass");
+            Assert(!WindowsNetworkHelper.IsSafeDohTemplateUrl("https://evil.com/q foo=bar"), "Space in DoH template must be rejected");
+            Assert(!WindowsNetworkHelper.IsSafeDohTemplateUrl("http://dns.example.com/dns-query"), "Non-HTTPS DoH template must be rejected");
+
+            Assert(WindowsNetworkHelper.IsValidIpLiteral("9.9.9.10"), "IPv4 literal should pass");
+            Assert(!WindowsNetworkHelper.IsValidIpLiteral("9.9.9.10 & whoami"), "Command injection in IP must be rejected");
+
+            Assert(WindowsNetworkHelper.IsValidInterfaceGuid("{D9C6A4E1-5B3F-4E8A-9C12-7F4B8D3A1205}"), "Valid brace GUID should pass");
+            Assert(!WindowsNetworkHelper.IsValidInterfaceGuid(@"..\System"), "Path traversal in GUID must be rejected");
+        }
+
+        private static void TestProxyPlainHttpSecurity()
+        {
+            AppConfig cfg = AppConfig.CreateDefault();
+            cfg.Whitelist = new List<string>();
+            TcpListener upstream = new TcpListener(IPAddress.Loopback, 0);
+            upstream.Start();
+            int upstreamPort = ((IPEndPoint)upstream.LocalEndpoint).Port;
+
+            string receivedRaw = null;
+            Task acceptTask = Task.Run(async delegate()
+            {
+                try
+                {
+                    using (TcpClient up = await upstream.AcceptTcpClientAsync())
+                    using (NetworkStream us = up.GetStream())
+                    {
+                        byte[] buf = new byte[4096];
+                        int n = await us.ReadAsync(buf, 0, buf.Length);
+                        receivedRaw = Encoding.ASCII.GetString(buf, 0, n);
+                        byte[] resp = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+                        await us.WriteAsync(resp, 0, resp.Length);
+                    }
+                }
+                catch { }
+            });
+
+            try
+            {
+                using (ProxyServer proxy = new ProxyServer(new StubLoopbackResolver(), cfg))
+                {
+                    proxy.Start(0);
+
+                    using (TcpClient c1 = new TcpClient())
+                    {
+                        c1.Connect(IPAddress.Loopback, proxy.ListenPort);
+                        NetworkStream ns1 = c1.GetStream();
+                        byte[] req1 = Encoding.ASCII.GetBytes(
+                            "GET http://plain-sec.test:" + upstreamPort + "/hello HTTP/1.1\r\n" +
+                            "Host: plain-sec.test:" + upstreamPort + "\r\n" +
+                            "Proxy-Authorization: Basic c2VjcmV0\r\n" +
+                            "X-Keep: yes\r\n\r\n");
+                        ns1.Write(req1, 0, req1.Length);
+                        byte[] rbuf = new byte[512];
+                        int rn = ns1.Read(rbuf, 0, rbuf.Length);
+                        string rtxt = Encoding.ASCII.GetString(rbuf, 0, rn);
+                        Assert(rtxt.Contains("200 OK"), "Valid plain HTTP request must succeed");
+                    }
+                    acceptTask.Wait(2000);
+                    Assert(!string.IsNullOrEmpty(receivedRaw), "Upstream must receive forwarded request");
+                    Assert(!receivedRaw.Contains("Proxy-Authorization"), "Proxy-Authorization header must be stripped");
+                    Assert(receivedRaw.Contains("X-Keep: yes"), "Regular headers must be preserved");
+
+                    using (TcpClient c2 = new TcpClient())
+                    {
+                        c2.Connect(IPAddress.Loopback, proxy.ListenPort);
+                        NetworkStream ns2 = c2.GetStream();
+                        byte[] badMethod = Encoding.ASCII.GetBytes(
+                            "BAD;METHOD http://plain-sec.test:" + upstreamPort + "/ HTTP/1.1\r\nHost: plain-sec.test\r\n\r\n");
+                        ns2.Write(badMethod, 0, badMethod.Length);
+                        byte[] rbuf2 = new byte[256];
+                        int rn2 = ns2.Read(rbuf2, 0, rbuf2.Length);
+                        string rtxt2 = Encoding.ASCII.GetString(rbuf2, 0, rn2);
+                        Assert(rtxt2.StartsWith("HTTP/1.1 400"), "Invalid HTTP method must return 400 Bad Request, got: " + rtxt2);
+                    }
+                }
+            }
+            finally
+            {
+                upstream.Stop();
+            }
+        }
+
+        private static void TestDomainMatcherFastNormalizeAndIpPrecheck()
+        {
+            string clean = "api.github.com";
+            string norm = DomainMatcher.NormalizeHost(clean);
+            Assert(object.ReferenceEquals(clean, norm), "Already-normalized host must return exact same string reference without allocation");
+            Assert(DomainMatcher.NormalizeHost("  [2606:4700:4700::1111]  ") == "2606:4700:4700::1111", "Bracketed IPv6 must normalize");
+            Assert(DomainMatcher.NormalizeHost("EXAMPLE.COM.") == "example.com", "Uppercase trailing dot must normalize");
+
+            Assert(!DomainMatcher.LooksLikeIpLiteral("example.com"), "Domain name must fail IP literal precheck");
+            Assert(!DomainMatcher.LooksLikeIpLiteral("123example.com"), "Digit-prefixed domain must fail IP literal precheck");
+            Assert(DomainMatcher.LooksLikeIpLiteral("127.0.0.1"), "IPv4 must pass IP literal precheck");
+            Assert(DomainMatcher.LooksLikeIpLiteral("2606:4700:4700::1111"), "IPv6 must pass IP literal precheck");
         }
 
         private static byte[] SendViaConnectProxy(int proxyPort, string connectHost, TcpListener upstreamListener, int upstreamPort, byte[] payload)

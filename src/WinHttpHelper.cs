@@ -15,7 +15,13 @@ namespace NologGuard
     {
         public const int WinHttpAccessTypeNoProxy = 1;
         public const int WinHttpFlagSecure = 0x00800000;
+        public const int WinHttpOptionDisableFeature = 63;
+        public const int WinHttpDisableCookies = 0x1;
+        public const int WinHttpDisableAuthentication = 0x4;
         public const int WinHttpOptionSecureProtocols = 84;
+        public const int WinHttpOptionRedirectPolicy = 88;
+        public const int WinHttpRedirectPolicyNever = 0;
+        public const int WinHttpRedirectPolicyDisallowHttpsToHttp = 1;
         public const int WinHttpOptionEnableHttpProtocol = 133;
         public const int WinHttpProtocolFlagHttp2 = 0x1;
         public const int WinHttpFlagTls12 = 0x0800;
@@ -53,6 +59,16 @@ namespace NologGuard
             }
         }
 
+        public static IntPtr CreateConnection(IntPtr sessionHandle, string connectTarget, ushort port)
+        {
+            IntPtr conn = WinHttpConnect(sessionHandle, connectTarget, port, 0);
+            if (conn == IntPtr.Zero)
+            {
+                throw new IOException("WinHttpConnect failed: " + Marshal.GetLastWin32Error());
+            }
+            return conn;
+        }
+
         public static byte[] ExecuteRequest(
             IntPtr sessionHandle,
             string method,
@@ -64,19 +80,35 @@ namespace NologGuard
             int maxResponseBytes,
             out int statusCode)
         {
-            statusCode = 0;
             IntPtr conn = IntPtr.Zero;
+            try
+            {
+                conn = CreateConnection(sessionHandle, connectTarget, port);
+                bool allowRedirects = !string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase);
+                return ExecuteRequestOnConnection(conn, method, path, extraHeaders, body, maxResponseBytes, allowRedirects, out statusCode);
+            }
+            finally
+            {
+                if (conn != IntPtr.Zero) WinHttpCloseHandle(conn);
+            }
+        }
+
+        public static byte[] ExecuteRequestOnConnection(
+            IntPtr connHandle,
+            string method,
+            string path,
+            string extraHeaders,
+            byte[] body,
+            int maxResponseBytes,
+            bool allowRedirects,
+            out int statusCode)
+        {
+            statusCode = 0;
             IntPtr req = IntPtr.Zero;
 
             try
             {
-                conn = WinHttpConnect(sessionHandle, connectTarget, port, 0);
-                if (conn == IntPtr.Zero)
-                {
-                    throw new IOException("WinHttpConnect failed: " + Marshal.GetLastWin32Error());
-                }
-
-                req = WinHttpOpenRequest(conn, method, path, null, null, IntPtr.Zero, WinHttpFlagSecure);
+                req = WinHttpOpenRequest(connHandle, method, path, null, null, IntPtr.Zero, WinHttpFlagSecure);
                 if (req == IntPtr.Zero)
                 {
                     throw new IOException("WinHttpOpenRequest failed: " + Marshal.GetLastWin32Error());
@@ -84,6 +116,12 @@ namespace NologGuard
 
                 int h2 = WinHttpProtocolFlagHttp2;
                 WinHttpSetOption(req, WinHttpOptionEnableHttpProtocol, ref h2, 4);
+
+                int disableFlags = WinHttpDisableCookies | WinHttpDisableAuthentication;
+                WinHttpSetOption(req, WinHttpOptionDisableFeature, ref disableFlags, 4);
+
+                int redirPolicy = allowRedirects ? WinHttpRedirectPolicyDisallowHttpsToHttp : WinHttpRedirectPolicyNever;
+                WinHttpSetOption(req, WinHttpOptionRedirectPolicy, ref redirPolicy, 4);
 
                 string hdrs = string.IsNullOrEmpty(extraHeaders) ? null : extraHeaders;
                 int hdrsLen = string.IsNullOrEmpty(hdrs) ? 0 : hdrs.Length;
@@ -105,8 +143,13 @@ namespace NologGuard
                 using (MemoryStream ms = new MemoryStream(Math.Min(maxResponseBytes, 512)))
                 {
                     int read;
-                    while (WinHttpReadData(req, buf, buf.Length, out read) && read > 0)
+                    while (true)
                     {
+                        if (!WinHttpReadData(req, buf, buf.Length, out read))
+                        {
+                            throw new IOException("WinHttpReadData failed: " + Marshal.GetLastWin32Error());
+                        }
+                        if (read == 0) break;
                         if (ms.Length + read > maxResponseBytes)
                         {
                             throw new IOException("Response exceeds size limit.");
@@ -119,7 +162,6 @@ namespace NologGuard
             finally
             {
                 if (req != IntPtr.Zero) WinHttpCloseHandle(req);
-                if (conn != IntPtr.Zero) WinHttpCloseHandle(conn);
             }
         }
 
@@ -243,6 +285,18 @@ namespace NologGuard
                 res.ErrorMessage = ex.Message;
                 return res;
             }
+        }
+
+        public static bool IsTrustedReleaseUrl(string url, string repoSlug)
+        {
+            if (string.IsNullOrEmpty(url) || string.IsNullOrEmpty(repoSlug)) return false;
+            Uri uri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri)) return false;
+            if (!string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)) return false;
+            if (!string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase)) return false;
+            if (!uri.IsDefaultPort) return false;
+            string expectedPrefix = "/" + repoSlug.Trim('/') + "/";
+            return uri.AbsolutePath.StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase);
         }
 
         public static string ExtractJsonField(string json, string key)

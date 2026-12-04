@@ -51,12 +51,39 @@ namespace NologGuard
         public static string NormalizeHost(string host)
         {
             if (string.IsNullOrEmpty(host)) return string.Empty;
+
+            int len = host.Length;
+            if (!char.IsWhiteSpace(host[0]) && !char.IsWhiteSpace(host[len - 1]) && host[0] != '[' && host[len - 1] != '.')
+            {
+                bool cleanAsciiLower = true;
+                for (int i = 0; i < len; i++)
+                {
+                    char c = host[i];
+                    bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == ':';
+                    if (!ok)
+                    {
+                        cleanAsciiLower = false;
+                        break;
+                    }
+                }
+                if (cleanAsciiLower) return host;
+            }
+
             string s = host.Trim().ToLowerInvariant();
             if (s.StartsWith("[", StringComparison.Ordinal) && s.EndsWith("]", StringComparison.Ordinal) && s.Length > 2)
             {
                 s = s.Substring(1, s.Length - 2);
             }
             return s.TrimEnd('.');
+        }
+
+        internal static bool LooksLikeIpLiteral(string normalizedHost)
+        {
+            if (string.IsNullOrEmpty(normalizedHost)) return false;
+            if (normalizedHost.IndexOf(':') >= 0) return true;
+            char first = normalizedHost[0];
+            char last = normalizedHost[normalizedHost.Length - 1];
+            return first >= '0' && first <= '9' && last >= '0' && last <= '9';
         }
 
         public static bool IsPrivateOrLoopbackIp(IPAddress ip)
@@ -93,7 +120,7 @@ namespace NologGuard
             if (h.Length == 0) return true;
 
             IPAddress ip;
-            if (IPAddress.TryParse(h, out ip))
+            if (LooksLikeIpLiteral(h) && IPAddress.TryParse(h, out ip))
             {
                 return IsPrivateOrLoopbackIp(ip);
             }
@@ -113,7 +140,7 @@ namespace NologGuard
             if (h.Length == 0) return false;
 
             IPAddress ip;
-            if (IPAddress.TryParse(h, out ip))
+            if (LooksLikeIpLiteral(h) && IPAddress.TryParse(h, out ip))
             {
                 if (IsPrivateOrLoopbackIp(ip)) return true;
                 return _exactRules.Contains(h);

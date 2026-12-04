@@ -57,6 +57,7 @@ echo [2/3] Compiling NologGuardTests.exe...
     src\ProxyServer.cs ^
     src\Strings.cs ^
     src\TlsClientHelloParser.cs ^
+    src\WindowsNetworkHelper.cs ^
     src\WinHttpHelper.cs ^
     tests\NologGuardTests.cs
 

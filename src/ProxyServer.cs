@@ -16,13 +16,15 @@ namespace NologGuard
     /// </summary>
     public sealed class ProxyServer : IDisposable
     {
+        public const int MaxConcurrentConnections = 512;
+
         private static readonly byte[] OkConnectResponseBytes =
             Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
 
         private static readonly ConcurrentBag<byte[]> SmallRelayPool = new ConcurrentBag<byte[]>();
         private static int _smallRelayPoolCount;
-        private const int SmallRelayBufSize = 8192;
-        private const int MaxSmallRelayPool = 32;
+        private const int SmallRelayBufSize = 16384;
+        private const int MaxSmallRelayPool = 24;
 
         private static readonly ConcurrentBag<byte[]> LargeScratchPool = new ConcurrentBag<byte[]>();
         private static int _largeScratchPoolCount;
@@ -212,6 +214,21 @@ namespace NologGuard
             {
                 try { cts.Dispose(); } catch { }
             }
+
+            DrainBufferPools();
+        }
+
+        private static void DrainBufferPools()
+        {
+            byte[] discarded;
+            while (SmallRelayPool.TryTake(out discarded))
+            {
+                Interlocked.Decrement(ref _smallRelayPoolCount);
+            }
+            while (LargeScratchPool.TryTake(out discarded))
+            {
+                Interlocked.Decrement(ref _largeScratchPoolCount);
+            }
         }
 
         public void ResetCounters()
@@ -270,6 +287,12 @@ namespace NologGuard
                 catch
                 {
                     if (ct.IsCancellationRequested) break;
+                    continue;
+                }
+
+                if (Interlocked.Read(ref _activeConnections) >= MaxConcurrentConnections)
+                {
+                    try { client.Close(); } catch { }
                     continue;
                 }
 
@@ -542,33 +565,114 @@ namespace NologGuard
             }
         }
 
+        private static async Task<TcpClient> TryConnectSingleAsync(IPAddress ip, int port, int timeoutMs, CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested) return null;
+            TcpClient tcp = new TcpClient(ip.AddressFamily);
+            try
+            {
+                using (CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    Task connectTask = tcp.ConnectAsync(ip, port);
+                    Task delayTask = Task.Delay(timeoutMs, timeoutCts.Token);
+                    Task done = await Task.WhenAny(connectTask, delayTask).ConfigureAwait(false);
+                    timeoutCts.Cancel();
+                    if (done == connectTask && !connectTask.IsFaulted && tcp.Connected)
+                    {
+                        return tcp;
+                    }
+                    ObserveFault(connectTask);
+                }
+            }
+            catch
+            {
+            }
+            try { tcp.Close(); } catch { }
+            return null;
+        }
+
+        private static void CloseLostConnectTask(Task<TcpClient> task)
+        {
+            if (task == null) return;
+            task.ContinueWith(
+                delegate(Task<TcpClient> t)
+                {
+                    if (t.IsFaulted)
+                    {
+                        var ignored = t.Exception;
+                        return;
+                    }
+                    if (t.Status == TaskStatus.RanToCompletion && t.Result != null)
+                    {
+                        try { t.Result.Close(); } catch { }
+                    }
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
         private static async Task<TcpClient> ConnectUpstreamAsync(IPAddress[] ips, int port, CancellationToken ct)
         {
             int limit = Math.Min(ips.Length, 4);
-            for (int i = 0; i < limit; i++)
+            if (limit <= 0 || ct.IsCancellationRequested) return null;
+
+            const int connectTimeoutMs = 3500;
+            if (limit == 1)
             {
-                if (ct.IsCancellationRequested) return null;
-                IPAddress ip = ips[i];
-                TcpClient tcp = new TcpClient(ip.AddressFamily);
-                try
+                return await TryConnectSingleAsync(ips[0], port, connectTimeoutMs, ct).ConfigureAwait(false);
+            }
+
+            Task<TcpClient> t0 = TryConnectSingleAsync(ips[0], port, connectTimeoutMs, ct);
+            using (CancellationTokenSource staggerCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                Task staggerDelay = Task.Delay(250, staggerCts.Token);
+                Task first = await Task.WhenAny(t0, staggerDelay).ConfigureAwait(false);
+                staggerCts.Cancel();
+                if (first == t0)
                 {
-                    using (CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                    TcpClient firstRes = await t0.ConfigureAwait(false);
+                    if (firstRes != null) return firstRes;
+                }
+            }
+
+            Task<TcpClient> t1 = TryConnectSingleAsync(ips[1], port, connectTimeoutMs, ct);
+            if (t0.IsCompleted)
+            {
+                TcpClient r1 = await t1.ConfigureAwait(false);
+                if (r1 != null) return r1;
+            }
+            else
+            {
+                Task done = await Task.WhenAny(t0, t1).ConfigureAwait(false);
+                if (done == t0)
+                {
+                    TcpClient r0 = await t0.ConfigureAwait(false);
+                    if (r0 != null)
                     {
-                        Task connectTask = tcp.ConnectAsync(ip, port);
-                        Task delayTask = Task.Delay(6000, timeoutCts.Token);
-                        Task done = await Task.WhenAny(connectTask, delayTask).ConfigureAwait(false);
-                        timeoutCts.Cancel();
-                        if (done == connectTask && !connectTask.IsFaulted && tcp.Connected)
-                        {
-                            return tcp;
-                        }
-                        ObserveFault(connectTask);
+                        CloseLostConnectTask(t1);
+                        return r0;
                     }
+                    TcpClient r1 = await t1.ConfigureAwait(false);
+                    if (r1 != null) return r1;
                 }
-                catch
+                else
                 {
+                    TcpClient r1 = await t1.ConfigureAwait(false);
+                    if (r1 != null)
+                    {
+                        CloseLostConnectTask(t0);
+                        return r1;
+                    }
+                    TcpClient r0 = await t0.ConfigureAwait(false);
+                    if (r0 != null) return r0;
                 }
-                try { tcp.Close(); } catch { }
+            }
+
+            for (int i = 2; i < limit; i++)
+            {
+                TcpClient fallback = await TryConnectSingleAsync(ips[i], port, connectTimeoutMs, ct).ConfigureAwait(false);
+                if (fallback != null) return fallback;
             }
             return null;
         }
@@ -779,6 +883,30 @@ namespace NologGuard
             return host.Length > 0;
         }
 
+        private static bool IsValidHttpToken(string value)
+        {
+            if (string.IsNullOrEmpty(value) || value.Length > 16) return false;
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+                if (!ok) return false;
+            }
+            return true;
+        }
+
+        private static bool ContainsForbiddenControlChars(string s, bool allowTab)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '\t' && allowTab) continue;
+                if (c < 0x20 || c == 0x7F) return true;
+            }
+            return false;
+        }
+
         private static bool TryRewritePlainHttpRequest(
             HttpHeaderRead header,
             out string targetHost,
@@ -789,16 +917,24 @@ namespace NologGuard
             targetPort = 80;
             rewrittenHeaders = null;
 
+            if (!IsValidHttpToken(header.Method)) return false;
+            if (!string.Equals(header.Version, "HTTP/1.1", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(header.Version, "HTTP/1.0", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
             string requestTarget = header.Target;
+            if (string.IsNullOrEmpty(requestTarget) || ContainsForbiddenControlChars(requestTarget, false)) return false;
             string hostHeaderVal = null;
 
             for (int i = 1; i < header.HeaderLines.Length; i++)
             {
                 string line = header.HeaderLines[i];
+                if (ContainsForbiddenControlChars(line, true)) return false;
                 if (line.StartsWith("Host:", StringComparison.OrdinalIgnoreCase))
                 {
                     hostHeaderVal = line.Substring(5).Trim();
-                    break;
                 }
             }
 
@@ -809,6 +945,7 @@ namespace NologGuard
                 targetHost = uri.Host;
                 targetPort = uri.Port > 0 ? uri.Port : 80;
                 requestTarget = string.IsNullOrEmpty(uri.PathAndQuery) ? "/" : uri.PathAndQuery;
+                if (ContainsForbiddenControlChars(requestTarget, false)) return false;
             }
             else if (!string.IsNullOrEmpty(hostHeaderVal))
             {
@@ -827,6 +964,8 @@ namespace NologGuard
                 string line = header.HeaderLines[i];
                 if (line.Length == 0) continue;
                 if (line.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase) ||
+                    line.StartsWith("Proxy-Authorization:", StringComparison.OrdinalIgnoreCase) ||
+                    line.StartsWith("Proxy-Authenticate:", StringComparison.OrdinalIgnoreCase) ||
                     line.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;

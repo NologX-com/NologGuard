@@ -52,16 +52,28 @@ namespace NologGuard
 
             if (exitRunning)
             {
+                try
+                {
+                    using (EventWaitHandle ev = EventWaitHandle.OpenExisting(TrayHost.ExitEventName))
+                    {
+                        ev.Set();
+                    }
+                }
+                catch
+                {
+                }
+
                 if (TrayHost.WmExitApp != 0)
                 {
                     PostMessage((IntPtr)HwndBroadcast, TrayHost.WmExitApp, IntPtr.Zero, IntPtr.Zero);
-                    using (SingleInstanceLock waitExit = SingleInstanceLock.TryAcquire(
-                        SingleInstanceLock.AppMutexName,
-                        true,
-                        3000))
-                    {
-                        // Wait briefly for running instance to cleanly disable protection and exit
-                    }
+                }
+
+                using (SingleInstanceLock waitExit = SingleInstanceLock.TryAcquire(
+                    SingleInstanceLock.AppMutexName,
+                    true,
+                    3000))
+                {
+                    // Wait briefly for running instance to cleanly disable protection and exit
                 }
                 return;
             }

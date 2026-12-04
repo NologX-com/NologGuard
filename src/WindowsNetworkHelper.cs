@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
@@ -484,6 +485,8 @@ namespace NologGuard
 
         private static void RegisterDohTemplates(DohProvider provider)
         {
+            if (provider == null || !IsSafeDohTemplateUrl(provider.Url)) return;
+
             List<string> list = new List<string>();
             if (provider.SystemDnsIpv4 != null) list.AddRange(provider.SystemDnsIpv4);
             if (provider.SystemDnsIpv6 != null) list.AddRange(provider.SystemDnsIpv6);
@@ -492,6 +495,7 @@ namespace NologGuard
             for (int i = 0; i < all.Length; i++)
             {
                 string ip = all[i];
+                if (!IsValidIpLiteral(ip)) continue;
                 string setCmd = string.Format("dns set encryption server={0} dohtemplate={1} autoupgrade=yes udpfallback=no", ip, provider.Url);
                 if (RunNetsh(setCmd) != 0)
                 {
@@ -503,19 +507,31 @@ namespace NologGuard
 
         private static void SetAdapterDns(bool ipv6, string nicName, string nicGuid, string[] servers, string dohUrl)
         {
-            string family = ipv6 ? "ipv6" : "ipv4";
-            RunNetsh(string.Format("interface {0} set dnsservers name=\"{1}\" static {2} primary validate=no", family, nicName, servers[0]));
-            for (int i = 1; i < servers.Length; i++)
+            string safeNicName = SanitizeNetshInterfaceName(nicName);
+            if (string.IsNullOrEmpty(safeNicName) || servers == null || servers.Length == 0) return;
+
+            List<string> validServers = new List<string>(servers.Length);
+            for (int i = 0; i < servers.Length; i++)
             {
-                RunNetsh(string.Format("interface {0} add dnsservers name=\"{1}\" {2} index={3} validate=no", family, nicName, servers[i], i + 1));
+                if (IsValidIpLiteral(servers[i])) validServers.Add(servers[i]);
+            }
+            if (validServers.Count == 0) return;
+
+            string family = ipv6 ? "ipv6" : "ipv4";
+            RunNetsh(string.Format("interface {0} set dnsservers name=\"{1}\" static {2} primary validate=no", family, safeNicName, validServers[0]));
+            for (int i = 1; i < validServers.Count; i++)
+            {
+                RunNetsh(string.Format("interface {0} add dnsservers name=\"{1}\" {2} index={3} validate=no", family, safeNicName, validServers[i], i + 1));
             }
 
+            if (!IsValidInterfaceGuid(nicGuid) || !IsSafeDohTemplateUrl(dohUrl)) return;
+
             string sub = ipv6 ? "Doh6" : "Doh";
-            for (int i = 0; i < servers.Length; i++)
+            for (int i = 0; i < validServers.Count; i++)
             {
                 string regPath = string.Format(
                     @"SYSTEM\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\{0}\DohInterfaceSettings\{1}\{2}",
-                    nicGuid, sub, servers[i]);
+                    nicGuid, sub, validServers[i]);
                 try
                 {
                     using (RegistryKey key = Registry.LocalMachine.CreateSubKey(regPath))
@@ -535,24 +551,32 @@ namespace NologGuard
 
         private static void RestoreAdapterDns(bool ipv6, string nicName, string prevNameServer)
         {
+            string safeNicName = SanitizeNetshInterfaceName(nicName);
+            if (string.IsNullOrEmpty(safeNicName)) return;
+
             string family = ipv6 ? "ipv6" : "ipv4";
             if (string.IsNullOrEmpty(prevNameServer))
             {
-                RunNetsh(string.Format("interface {0} set dnsservers name=\"{1}\" source=dhcp", family, nicName));
+                RunNetsh(string.Format("interface {0} set dnsservers name=\"{1}\" source=dhcp", family, safeNicName));
                 return;
             }
 
-            string[] servers = prevNameServer.Split(new char[] { ',', ' ' }, StringSplitOptions.RemoveEmptyEntries);
-            if (servers.Length == 0)
+            string[] rawServers = prevNameServer.Split(new char[] { ',', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            List<string> servers = new List<string>(rawServers.Length);
+            for (int i = 0; i < rawServers.Length; i++)
             {
-                RunNetsh(string.Format("interface {0} set dnsservers name=\"{1}\" source=dhcp", family, nicName));
+                if (IsValidIpLiteral(rawServers[i])) servers.Add(rawServers[i]);
+            }
+            if (servers.Count == 0)
+            {
+                RunNetsh(string.Format("interface {0} set dnsservers name=\"{1}\" source=dhcp", family, safeNicName));
                 return;
             }
 
-            RunNetsh(string.Format("interface {0} set dnsservers name=\"{1}\" static {2} primary validate=no", family, nicName, servers[0]));
-            for (int i = 1; i < servers.Length; i++)
+            RunNetsh(string.Format("interface {0} set dnsservers name=\"{1}\" static {2} primary validate=no", family, safeNicName, servers[0]));
+            for (int i = 1; i < servers.Count; i++)
             {
-                RunNetsh(string.Format("interface {0} add dnsservers name=\"{1}\" {2} index={3} validate=no", family, nicName, servers[i], i + 1));
+                RunNetsh(string.Format("interface {0} add dnsservers name=\"{1}\" {2} index={3} validate=no", family, safeNicName, servers[i], i + 1));
             }
         }
 
@@ -607,13 +631,76 @@ namespace NologGuard
         {
             if (_storeLoopbackEnsured) return;
             _storeLoopbackEnsured = true;
-            RunProcessSilent("CheckNetIsolation.exe", "LoopbackExempt -a -n=Microsoft.WindowsStore_8wekyb3d8bbwe");
-            RunProcessSilent("CheckNetIsolation.exe", "LoopbackExempt -a -n=Microsoft.StorePurchaseApp_8wekyb3d8bbwe");
+            string exe = ResolveSystemExe("CheckNetIsolation.exe");
+            RunProcessSilent(exe, "LoopbackExempt -a -n=Microsoft.WindowsStore_8wekyb3d8bbwe");
+            RunProcessSilent(exe, "LoopbackExempt -a -n=Microsoft.StorePurchaseApp_8wekyb3d8bbwe");
         }
 
         private static int RunNetsh(string args)
         {
-            return RunProcessSilent("netsh.exe", args);
+            return RunProcessSilent(ResolveSystemExe("netsh.exe"), args);
+        }
+
+        private static string ResolveSystemExe(string exeName)
+        {
+            try
+            {
+                string sysPath = Path.Combine(Environment.SystemDirectory, exeName);
+                if (File.Exists(sysPath)) return sysPath;
+            }
+            catch
+            {
+            }
+            return exeName;
+        }
+
+        internal static string SanitizeNetshInterfaceName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            string s = name.Trim();
+            if (s.Length == 0 || s.Length > 256) return null;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c < 0x20 || c == 0x7F || c == '"' || c == '|' || c == '&' || c == '<' || c == '>' || c == ';' || c == '%')
+                {
+                    return null;
+                }
+            }
+            return s;
+        }
+
+        internal static bool IsSafeDohTemplateUrl(string url)
+        {
+            if (string.IsNullOrEmpty(url) || url.Length > 1024) return false;
+            for (int i = 0; i < url.Length; i++)
+            {
+                char c = url[i];
+                if (c <= ' ' || c == '"' || c == ';' || c == '&' || c == '|' || c == 0x7F) return false;
+            }
+            Uri uri;
+            return Uri.TryCreate(url, UriKind.Absolute, out uri) &&
+                   string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase) &&
+                   !string.IsNullOrEmpty(uri.Host);
+        }
+
+        internal static bool IsValidIpLiteral(string ip)
+        {
+            if (string.IsNullOrEmpty(ip)) return false;
+            for (int i = 0; i < ip.Length; i++)
+            {
+                char c = ip[i];
+                if (c <= ' ' || c == '"' || c == ';' || c == '&' || c == '|' || c == 0x7F) return false;
+            }
+            IPAddress parsed;
+            return IPAddress.TryParse(ip, out parsed);
+        }
+
+        internal static bool IsValidInterfaceGuid(string guid)
+        {
+            if (string.IsNullOrEmpty(guid) || guid.Contains("..")) return false;
+            Guid g;
+            return Guid.TryParse(guid, out g);
         }
 
         private static int RunProcessSilent(string fileName, string args)
@@ -670,16 +757,11 @@ namespace NologGuard
             try
             {
                 string path = AppConfig.BackupStatePath;
-                string dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                {
-                    Directory.CreateDirectory(dir);
-                }
                 using (MemoryStream ms = new MemoryStream())
                 {
                     DataContractJsonSerializer ser = new DataContractJsonSerializer(typeof(BackupState));
                     ser.WriteObject(ms, state);
-                    File.WriteAllBytes(path, ms.ToArray());
+                    AppConfig.WriteAllBytesAtomic(path, ms.ToArray());
                 }
             }
             catch

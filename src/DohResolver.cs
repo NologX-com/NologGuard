@@ -34,9 +34,15 @@ namespace NologGuard
             public DateTime ExpiresUtc;
         }
 
+        private readonly ConcurrentDictionary<string, IntPtr> _connCache =
+            new ConcurrentDictionary<string, IntPtr>(StringComparer.OrdinalIgnoreCase);
+
         private IntPtr _sessionHandle;
         private readonly object _providerLock = new object();
+        private readonly object _connCreateLock = new object();
+        private readonly CancellationTokenSource _disposeCts = new CancellationTokenSource();
         private DohProvider _provider;
+        private int _preferredTargetIndex = 0;
         private long _totalQueries;
         private long _cacheHits;
         private bool _disposed;
@@ -66,6 +72,7 @@ namespace NologGuard
                 if (!string.Equals(_provider.Url, provider.Url, StringComparison.OrdinalIgnoreCase))
                 {
                     _provider = provider;
+                    Interlocked.Exchange(ref _preferredTargetIndex, 0);
                     _cache.Clear();
                 }
             }
@@ -85,7 +92,7 @@ namespace NologGuard
             }
 
             IPAddress literalIp;
-            if (IPAddress.TryParse(normalized, out literalIp))
+            if (DomainMatcher.LooksLikeIpLiteral(normalized) && IPAddress.TryParse(normalized, out literalIp))
             {
                 return new IPAddress[] { literalIp };
             }
@@ -106,17 +113,9 @@ namespace NologGuard
 
             Task<IPAddress[]> inflightTask = _inflight.GetOrAdd(
                 normalized,
-                delegate(string key) { return ResolveAndCacheAsync(key, ct); });
+                delegate(string key) { return ResolveAndCacheAsync(key, _disposeCts.Token); });
 
-            try
-            {
-                return await inflightTask.ConfigureAwait(false);
-            }
-            finally
-            {
-                Task<IPAddress[]> removed;
-                _inflight.TryRemove(normalized, out removed);
-            }
+            return await inflightTask.ConfigureAwait(false);
         }
 
         public async Task<Tuple<bool, int, string>> ProbeLatencyAsync(CancellationToken ct)
@@ -142,71 +141,148 @@ namespace NologGuard
 
         private async Task<IPAddress[]> ResolveAndCacheAsync(string host, CancellationToken ct)
         {
-            DohProvider provider = CurrentProvider;
-            DnsWireCodec.DnsParseResult aRes = await QuerySingleTypeAsync(provider, host, DnsWireCodec.TypeA, ct).ConfigureAwait(false);
+            try
+            {
+                DohProvider provider = CurrentProvider;
+                DnsWireCodec.DnsParseResult aRes = await QuerySingleTypeAsync(provider, host, DnsWireCodec.TypeA, ct).ConfigureAwait(false);
 
-            List<IPAddress> list = new List<IPAddress>();
-            int ttl = 60;
-            bool cacheNegative = false;
+                List<IPAddress> list = new List<IPAddress>();
+                int ttl = 60;
+                bool cacheNegative = false;
 
-            if (aRes != null && aRes.Addresses.Count > 0)
-            {
-                list.AddRange(aRes.Addresses);
-                ttl = aRes.MinTtlSeconds;
-            }
-            else if (aRes != null && aRes.RCode == 3)
-            {
-                // NXDOMAIN: domain does not exist for any record type; skip redundant AAAA roundtrip.
-                cacheNegative = true;
-                ttl = 20;
-            }
-            else
-            {
-                DnsWireCodec.DnsParseResult aaaaRes = await QuerySingleTypeAsync(provider, host, DnsWireCodec.TypeAAAA, ct).ConfigureAwait(false);
-                if (aaaaRes != null && aaaaRes.Addresses.Count > 0)
+                if (aRes != null && aRes.Addresses.Count > 0)
                 {
-                    list.AddRange(aaaaRes.Addresses);
-                    ttl = aaaaRes.MinTtlSeconds;
-                }
-                else if (aaaaRes != null && (aaaaRes.RCode == 0 || aaaaRes.RCode == 3))
-                {
-                    cacheNegative = true;
-                    ttl = 15;
-                }
-            }
-
-            if (list.Count == 0)
-            {
-                if (cacheNegative)
-                {
-                    if (_cache.Count > 4096) PruneExpiredCache();
-                    _cache[host] = new CacheEntry
+                    List<IPAddress> safeA = FilterSafeDohAddresses(aRes.Addresses);
+                    if (safeA.Count > 0)
                     {
-                        Addresses = EmptyAddresses,
-                        ExpiresUtc = DateTime.UtcNow.AddSeconds(ttl)
-                    };
+                        list.AddRange(safeA);
+                        ttl = aRes.MinTtlSeconds;
+                    }
+                    else
+                    {
+                        // DoH returned sinkhole / loopback-only A records (e.g. 0.0.0.0 or 127.0.0.1)
+                        cacheNegative = true;
+                        ttl = 20;
+                    }
                 }
-                return EmptyAddresses;
+                else if (aRes != null && aRes.RCode == 3)
+                {
+                    // NXDOMAIN: domain does not exist for any record type; skip redundant AAAA roundtrip.
+                    cacheNegative = true;
+                    ttl = 20;
+                }
+                else
+                {
+                    DnsWireCodec.DnsParseResult aaaaRes = await QuerySingleTypeAsync(provider, host, DnsWireCodec.TypeAAAA, ct).ConfigureAwait(false);
+                    if (aaaaRes != null && aaaaRes.Addresses.Count > 0)
+                    {
+                        List<IPAddress> safeAAAA = FilterSafeDohAddresses(aaaaRes.Addresses);
+                        if (safeAAAA.Count > 0)
+                        {
+                            list.AddRange(safeAAAA);
+                            ttl = aaaaRes.MinTtlSeconds;
+                        }
+                        else
+                        {
+                            cacheNegative = true;
+                            ttl = 20;
+                        }
+                    }
+                    else if (aaaaRes != null && (aaaaRes.RCode == 0 || aaaaRes.RCode == 3))
+                    {
+                        cacheNegative = true;
+                        ttl = 15;
+                    }
+                }
+
+                if (list.Count == 0)
+                {
+                    if (cacheNegative)
+                    {
+                        if (_cache.Count > 4096) PruneExpiredCache();
+                        _cache[host] = new CacheEntry
+                        {
+                            Addresses = EmptyAddresses,
+                            ExpiresUtc = DateTime.UtcNow.AddSeconds(ttl)
+                        };
+                    }
+                    return EmptyAddresses;
+                }
+
+                if (_cache.Count > 4096)
+                {
+                    PruneExpiredCache();
+                }
+
+                IPAddress[] result = list.ToArray();
+                _cache[host] = new CacheEntry
+                {
+                    Addresses = result,
+                    ExpiresUtc = DateTime.UtcNow.AddSeconds(ttl)
+                };
+
+                return result;
+            }
+            finally
+            {
+                Task<IPAddress[]> removed;
+                _inflight.TryRemove(host, out removed);
+            }
+        }
+
+        internal static List<IPAddress> FilterSafeDohAddresses(List<IPAddress> raw)
+        {
+            List<IPAddress> safe = new List<IPAddress>(raw != null ? raw.Count : 0);
+            if (raw == null) return safe;
+
+            for (int i = 0; i < raw.Count; i++)
+            {
+                IPAddress ip = raw[i];
+                if (!IsSafeExternalDohAddress(ip)) continue;
+                safe.Add(ip);
+            }
+            return safe;
+        }
+
+        private static bool IsSafeExternalDohAddress(IPAddress ip)
+        {
+            if (ip == null) return false;
+            if (IPAddress.IsLoopback(ip)) return false;
+            if (ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any)) return false;
+
+            if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+            {
+                byte[] b4 = ip.GetAddressBytes();
+                if (b4[0] == 0) return false; // 0.0.0.0/8 ("this network" / sinkhole)
+                return true;
             }
 
-            if (_cache.Count > 4096)
+            if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
             {
-                PruneExpiredCache();
+                byte[] b16 = ip.GetAddressBytes();
+                bool isMapped = true;
+                for (int i = 0; i < 10; i++)
+                {
+                    if (b16[i] != 0)
+                    {
+                        isMapped = false;
+                        break;
+                    }
+                }
+                if (isMapped && b16[10] == 0xFF && b16[11] == 0xFF)
+                {
+                    if (b16[12] == 0 || b16[12] == 127) return false;
+                }
             }
 
-            IPAddress[] result = list.ToArray();
-            _cache[host] = new CacheEntry
-            {
-                Addresses = result,
-                ExpiresUtc = DateTime.UtcNow.AddSeconds(ttl)
-            };
-
-            return result;
+            return true;
         }
 
         private void PruneExpiredCache()
         {
             DateTime now = DateTime.UtcNow;
+            List<KeyValuePair<string, DateTime>> remaining = new List<KeyValuePair<string, DateTime>>();
+
             foreach (KeyValuePair<string, CacheEntry> kv in _cache)
             {
                 if (kv.Value.ExpiresUtc <= now)
@@ -214,11 +290,65 @@ namespace NologGuard
                     CacheEntry ignored;
                     _cache.TryRemove(kv.Key, out ignored);
                 }
+                else
+                {
+                    remaining.Add(new KeyValuePair<string, DateTime>(kv.Key, kv.Value.ExpiresUtc));
+                }
             }
 
-            if (_cache.Count > 4096)
+            if (_cache.Count > 4096 && remaining.Count > 3072)
             {
-                _cache.Clear();
+                remaining.Sort(delegate(KeyValuePair<string, DateTime> a, KeyValuePair<string, DateTime> b)
+                {
+                    return DateTime.Compare(a.Value, b.Value);
+                });
+
+                int toEvict = remaining.Count - 3072;
+                for (int i = 0; i < toEvict; i++)
+                {
+                    CacheEntry ignored;
+                    _cache.TryRemove(remaining[i].Key, out ignored);
+                }
+            }
+        }
+
+        private IntPtr GetOrCreateConnection(string connectTarget, ushort port)
+        {
+            string key = connectTarget + ":" + port;
+            IntPtr existing;
+            if (_connCache.TryGetValue(key, out existing) && existing != IntPtr.Zero)
+            {
+                return existing;
+            }
+
+            lock (_connCreateLock)
+            {
+                if (_disposed || _sessionHandle == IntPtr.Zero)
+                {
+                    throw new ObjectDisposedException("DohResolver");
+                }
+                if (_connCache.TryGetValue(key, out existing) && existing != IntPtr.Zero)
+                {
+                    return existing;
+                }
+                IntPtr created = WinHttpHelper.CreateConnection(_sessionHandle, connectTarget, port);
+                _connCache[key] = created;
+                return created;
+            }
+        }
+
+        private void EvictConnection(string connectTarget, ushort port, IntPtr failedHandle)
+        {
+            string key = connectTarget + ":" + port;
+            lock (_connCreateLock)
+            {
+                IntPtr current;
+                if (_connCache.TryGetValue(key, out current) && current == failedHandle)
+                {
+                    IntPtr removed;
+                    _connCache.TryRemove(key, out removed);
+                    WinHttpHelper.CloseHandle(removed);
+                }
             }
         }
 
@@ -237,10 +367,28 @@ namespace NologGuard
                     ? provider.BootstrapIps
                     : new string[] { provider.Host };
 
+                string hostHeader = provider.Port == 443
+                    ? provider.Host
+                    : (provider.Host + ":" + provider.Port);
+                string headers = "Host: " + hostHeader + "\r\n" +
+                                 "Content-Type: application/dns-message\r\n" +
+                                 "Accept: application/dns-message\r\n";
+
+                int startIdx = Thread.VolatileRead(ref _preferredTargetIndex);
+                if (startIdx < 0 || startIdx >= targets.Length) startIdx = 0;
+
                 Exception lastEx = null;
-                for (int i = 0; i < targets.Length; i++)
+                for (int offset = 0; offset < targets.Length; offset++)
                 {
                     ct.ThrowIfCancellationRequested();
+                    int idx = (startIdx + offset) % targets.Length;
+                    string connectTarget = targets[idx];
+                    if (connectTarget.IndexOf(':') >= 0 && !connectTarget.StartsWith("[", StringComparison.Ordinal))
+                    {
+                        connectTarget = "[" + connectTarget + "]";
+                    }
+
+                    IntPtr conn = IntPtr.Zero;
                     try
                     {
                         if (_disposed || _sessionHandle == IntPtr.Zero)
@@ -248,29 +396,16 @@ namespace NologGuard
                             throw new ObjectDisposedException("DohResolver");
                         }
 
-                        string hostHeader = provider.Port == 443
-                            ? provider.Host
-                            : (provider.Host + ":" + provider.Port);
-                        string headers = "Host: " + hostHeader + "\r\n" +
-                                         "Content-Type: application/dns-message\r\n" +
-                                         "Accept: application/dns-message\r\n";
-
-                        string connectTarget = targets[i];
-                        if (connectTarget.IndexOf(':') >= 0 && !connectTarget.StartsWith("[", StringComparison.Ordinal))
-                        {
-                            connectTarget = "[" + connectTarget + "]";
-                        }
-
+                        conn = GetOrCreateConnection(connectTarget, provider.Port);
                         int status;
-                        byte[] rawResp = WinHttpHelper.ExecuteRequest(
-                            _sessionHandle,
+                        byte[] rawResp = WinHttpHelper.ExecuteRequestOnConnection(
+                            conn,
                             "POST",
-                            connectTarget,
-                            provider.Port,
                             provider.Path,
                             headers,
                             query,
                             65536,
+                            false,
                             out status);
 
                         if (status != 200)
@@ -281,12 +416,17 @@ namespace NologGuard
                         DnsWireCodec.DnsParseResult parsed = DnsWireCodec.ParseResponse(rawResp, qType);
                         if (parsed.RCode == 0 || parsed.RCode == 3)
                         {
+                            Interlocked.Exchange(ref _preferredTargetIndex, idx);
                             return parsed;
                         }
                     }
                     catch (Exception ex)
                     {
                         lastEx = ex;
+                        if (conn != IntPtr.Zero)
+                        {
+                            EvictConnection(connectTarget, provider.Port, conn);
+                        }
                     }
                 }
 
@@ -321,8 +461,21 @@ namespace NologGuard
         {
             if (_disposed) return;
             _disposed = true;
-            WinHttpHelper.CloseHandle(_sessionHandle);
-            _sessionHandle = IntPtr.Zero;
+            try { _disposeCts.Cancel(); } catch { }
+
+            lock (_connCreateLock)
+            {
+                foreach (KeyValuePair<string, IntPtr> kv in _connCache)
+                {
+                    WinHttpHelper.CloseHandle(kv.Value);
+                }
+                _connCache.Clear();
+
+                WinHttpHelper.CloseHandle(_sessionHandle);
+                _sessionHandle = IntPtr.Zero;
+            }
+
+            try { _disposeCts.Dispose(); } catch { }
         }
     }
 }

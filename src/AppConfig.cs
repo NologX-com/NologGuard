@@ -125,6 +125,10 @@ namespace NologGuard
         {
             if (string.Equals(id, "custom", StringComparison.OrdinalIgnoreCase))
             {
+                if (!IsSafeCustomDohUrl(customUrl))
+                {
+                    return Presets[0];
+                }
                 Uri uri;
                 if (Uri.TryCreate(customUrl, UriKind.Absolute, out uri) &&
                     string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase) &&
@@ -179,13 +183,26 @@ namespace NologGuard
 
             return Presets[0];
         }
+
+        internal static bool IsSafeCustomDohUrl(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return false;
+            string s = url.Trim();
+            if (s.Length == 0 || s.Length > 1024) return false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c <= ' ' || c == '"' || c == ';' || c == '&' || c == '|' || c == 0x7F) return false;
+            }
+            return true;
+        }
     }
 
     [DataContract]
     public sealed class AppConfig
     {
-        public const string AppVersion = "1.2.5";
-        public const string UserAgent = "NologGuard/1.2.5 (NologX.com)";
+        public const string AppVersion = "1.2.6";
+        public const string UserAgent = "NologGuard/1.2.6 (NologX.com)";
         public const string GitHubRepo = "NologX-com/NologGuard";
 
         [DataMember] public string Language { get; set; }
@@ -348,17 +365,44 @@ namespace NologGuard
         public void Save(string filePath)
         {
             Normalize();
+            using (MemoryStream ms = new MemoryStream())
+            {
+                DataContractJsonSerializer ser = new DataContractJsonSerializer(typeof(AppConfig));
+                ser.WriteObject(ms, this);
+                WriteAllBytesAtomic(filePath, ms.ToArray());
+            }
+        }
+
+        internal static void WriteAllBytesAtomic(string filePath, byte[] data)
+        {
             string dir = Path.GetDirectoryName(filePath);
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
             {
                 Directory.CreateDirectory(dir);
             }
 
-            using (MemoryStream ms = new MemoryStream())
+            string tmpPath = filePath + ".tmp";
+            try
             {
-                DataContractJsonSerializer ser = new DataContractJsonSerializer(typeof(AppConfig));
-                ser.WriteObject(ms, this);
-                File.WriteAllBytes(filePath, ms.ToArray());
+                File.WriteAllBytes(tmpPath, data);
+                if (File.Exists(filePath))
+                {
+                    try
+                    {
+                        File.Replace(tmpPath, filePath, null);
+                        return;
+                    }
+                    catch
+                    {
+                        File.Delete(filePath);
+                    }
+                }
+                File.Move(tmpPath, filePath);
+            }
+            catch
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                throw;
             }
         }
 

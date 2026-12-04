@@ -1711,8 +1711,7 @@ namespace NologGuard
                     {
                         _txtUpdateStatus.Foreground = WpfTheme.AccentGreen;
                         _txtUpdateStatus.Text = string.Format(T("upd_available"), ver);
-                        if (!string.IsNullOrEmpty(res.ReleaseUrl) &&
-                            res.ReleaseUrl.StartsWith("https://github.com/", StringComparison.OrdinalIgnoreCase))
+                        if (UpdateChecker.IsTrustedReleaseUrl(res.ReleaseUrl, AppConfig.GitHubRepo))
                         {
                             try { Process.Start(res.ReleaseUrl); } catch { }
                         }

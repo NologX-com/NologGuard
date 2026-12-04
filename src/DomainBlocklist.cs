@@ -387,7 +387,7 @@ namespace NologGuard
             if (h.Length == 0) return false;
 
             IPAddress ip;
-            if (IPAddress.TryParse(h, out ip)) return false;
+            if (DomainMatcher.LooksLikeIpLiteral(h) && IPAddress.TryParse(h, out ip)) return false;
             if (DomainMatcher.IsLocalOnlyHostname(h)) return false;
             if (IsBuiltInSafeGoogleIdHost(h)) return false;
 

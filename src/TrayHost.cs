@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
 using Forms = System.Windows.Forms;
@@ -14,6 +15,7 @@ namespace NologGuard
     {
         public static int WmShowMe = 0;
         public static int WmExitApp = 0;
+        public const string ExitEventName = @"Local\NologGuard_Exit_Event";
 
         public const int PauseModeNone = 0;
         public const int PauseModeAdBlock = 1;
@@ -43,6 +45,8 @@ namespace NologGuard
         private Forms.ToolStripMenuItem _trayResumeItem;
         private Forms.ToolStripMenuItem _trayExitItem;
         private BroadcastWindow _broadcastWindow;
+        private EventWaitHandle _exitEvent;
+        private RegisteredWaitHandle _exitWaitReg;
 
         private MainWindow _window;
         private DispatcherTimer _pauseTimer;
@@ -76,8 +80,33 @@ namespace NologGuard
             _iconOn = WpfTheme.CreateShieldIcon(true);
 
             _broadcastWindow = new BroadcastWindow(this);
+            RegisterExitEvent();
             InitializeTray();
             RefreshTrayLocalization();
+        }
+
+        private void RegisterExitEvent()
+        {
+            try
+            {
+                bool createdNew;
+                _exitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ExitEventName, out createdNew);
+                _exitWaitReg = ThreadPool.RegisterWaitForSingleObject(
+                    _exitEvent,
+                    delegate(object state, bool timedOut)
+                    {
+                        if (!timedOut && !_isShuttingDown)
+                        {
+                            try { _dispatcher.BeginInvoke(new Action(ShutdownAndExit)); } catch { }
+                        }
+                    },
+                    null,
+                    -1,
+                    false);
+            }
+            catch
+            {
+            }
         }
 
         public AppConfig Config { get { return _config; } }
@@ -415,6 +444,17 @@ namespace NologGuard
             if (_trimTimer != null) { _trimTimer.Stop(); _trimTimer = null; }
             if (_idleTrimTimer != null) { _idleTrimTimer.Stop(); _idleTrimTimer = null; }
 
+            if (_exitWaitReg != null)
+            {
+                try { _exitWaitReg.Unregister(null); } catch { }
+                _exitWaitReg = null;
+            }
+            if (_exitEvent != null)
+            {
+                try { _exitEvent.Close(); } catch { }
+                _exitEvent = null;
+            }
+
             if (_isProtected)
             {
                 _proxy.Stop();
@@ -498,7 +538,7 @@ namespace NologGuard
             if (_idleTrimTimer == null)
             {
                 _idleTrimTimer = new DispatcherTimer(DispatcherPriority.Background);
-                _idleTrimTimer.Interval = TimeSpan.FromSeconds(15);
+                _idleTrimTimer.Interval = TimeSpan.FromSeconds(120);
                 _idleTrimTimer.Tick += delegate(object s, EventArgs e)
                 {
                     if (_window != null || _isShuttingDown)
@@ -506,7 +546,10 @@ namespace NologGuard
                         _idleTrimTimer.Stop();
                         return;
                     }
-                    WindowsNetworkHelper.TrimMemory(false);
+                    if (_proxy.ActiveConnections == 0)
+                    {
+                        WindowsNetworkHelper.TrimMemory(false);
+                    }
                 };
             }
             _idleTrimTimer.Start();
